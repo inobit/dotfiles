@@ -744,4 +744,307 @@ config.set_environment_variables = {
 	TTY_COLOR_MODE = detect_mode(),
 }
 
+-- ===== scp 上传/下载（本地 WezTerm，纯 Lua；传输由本地 scp 在新标签页交互完成）=====
+-- 自动解析只信任别名样式（无 @、无冒号、非 IPv4 字面量），端口/用户/密钥/跳板走 ~/.ssh/config；
+-- IP、user@IP、解析失败一律弹窗手输。手动格式：别名 / user@IP / user@IP:端口 / [IPv6]:端口。
+-- 密码不经本片段收集：scp 在新标签页里提示（密码 / 指纹确认 / 2FA）。
+-- 普通上传/下载用 LEADER+u / LEADER+D（小写 d 已绑 DetachDomain），强制手输用 Ctrl+Alt+Shift+U/D，诊断 Ctrl+Alt+I。
+local scp_act = wezterm.action
+local DOWNLOAD_DIR = wezterm.home_dir .. '\\Downloads'
+local MANUAL_SERVER_HINT = '格式：别名 / user@IP / user@IP:端口 / [IPv6]:端口，例：myalias、ubuntu@1.2.3.4:2222'
+
+-- 执行 scp 的 shell：pwsh 优先，PATH 里没有才回退 powershell.exe(5.1)；取剪贴板那段仍固定 powershell.exe
+local function scp_find_on_path(name)
+	local path = os.getenv('PATH') or ''
+	for dir in path:gmatch('[^;]+') do
+		local f = io.open(dir:gsub('[/\\]+$', '') .. '\\' .. name, 'r')
+		if f then
+			f:close()
+			return true
+		end
+	end
+	return false
+end
+local SCP_SHELL = scp_find_on_path('pwsh.exe') and 'pwsh.exe' or 'powershell.exe'
+
+-- 从本地 ssh 前台进程的命令行里挑出目标，如 ssh -p 2222 myserver -> myserver
+local function ssh_destination(pane)
+	local info = pane:get_foreground_process_info()
+	if not info or not info.argv or #info.argv == 0 then
+		return nil
+	end
+	local exe = (info.executable or ''):lower():gsub('.*[/\\]', '')
+	-- executable 查询失败时不要靠 argv[0] 猜，前台可能根本不是 ssh
+	if exe ~= 'ssh' and exe ~= 'ssh.exe' then
+		return nil
+	end
+	local first = (info.argv[1] or ''):lower():gsub('.*[/\\]', '')
+	if first ~= 'ssh' and first ~= 'ssh.exe' then
+		return nil
+	end
+	local OPTS_WITH_ARG = 'BbcDEeFIiJLlmOoPpQRSWw'
+	local i = 2
+	while i <= #info.argv do
+		local a = info.argv[i]
+		if a == '--' then
+			return info.argv[i + 1]
+		end
+		if a:sub(1, 1) ~= '-' or a == '-' then
+			if a == '-' then
+				return nil
+			end
+			return a
+		end
+		local consumed = false
+		for j = 2, #a do
+			if OPTS_WITH_ARG:find(a:sub(j, j), 1, true) then
+				consumed = (j == #a) -- 选项参数是下一个 argv，如 -p 2222
+				break
+			end
+		end
+		i = i + (consumed and 2 or 1)
+	end
+	return nil
+end
+
+-- 只信任“别名样式”：无 @、无冒号、不是 IPv4 字面量；别名之外的信息（端口等）一律走手动输入
+local function is_alias_like(d)
+	if d == nil or d == '' or d:sub(1, 1) == '-' then
+		return false
+	end
+	if d:find('@', 1, true) or d:find(':', 1, true) then
+		return false
+	end
+	if d:match('^%d+%.%d+%.%d+%.%d+$') then
+		return false
+	end
+	return d:match('^[A-Za-z0-9][%w%._%-]*$') ~= nil
+end
+
+local function valid_port(p)
+	local n = tonumber(p)
+	return n ~= nil and n >= 1 and n <= 65535
+end
+
+-- 手动服务器规格 -> host（IPv6 带方括号）, port|nil；非法返回 nil
+local function parse_manual_server(line)
+	if not line then
+		return nil
+	end
+	line = line:match('^%s*(.-)%s*$')
+	if line == '' or line:find('%s') or line:sub(1, 1) == '-' then
+		return nil
+	end
+	local inside, v6port = line:match('^%[(.-)%]:(%d+)$')
+	if not inside then
+		inside = line:match('^%[(.-)%]$')
+	end
+	if inside then
+		if inside == '' or not inside:match('^[0-9A-Fa-f:%.]+$') then
+			return nil
+		end
+		if v6port and not valid_port(v6port) then
+			return nil
+		end
+		return '[' .. inside .. ']', v6port
+	end
+	local host, port = line:match('^(.+):(%d+)$')
+	if host and host:find(':', 1, true) then
+		return nil -- 未加方括号的 IPv6 请按提示格式写 [IPv6]:端口
+	end
+	if not host then
+		host = line
+	end
+	if port and not valid_port(port) then
+		return nil
+	end
+	if host == '' or host:sub(1, 1) == '-' or host:sub(1, 1) == '@' then
+		return nil
+	end
+	if not host:match('^[%w%._%-%@]+$') then
+		return nil
+	end
+	return host, port
+end
+
+local function server_display(host, port)
+	if port then
+		return host .. ':' .. port
+	end
+	return host
+end
+
+-- 解析出别名直接用；其余情况弹窗手输，格式见 MANUAL_SERVER_HINT
+local function with_host(window, pane, force_manual, fn)
+	local dest = (not force_manual) and ssh_destination(pane) or nil
+	if is_alias_like(dest) then
+		fn(dest, nil)
+		return
+	end
+	window:perform_action(scp_act.PromptInputLine {
+		description = '输入服务器：' .. MANUAL_SERVER_HINT .. '\n回车确认，Esc 取消：',
+		initial_value = '',
+		action = wezterm.action_callback(function(_, _, line)
+			if not line or line:match('^%s*$') then
+				return
+			end
+			local host, port = parse_manual_server(line)
+			if not host then
+				window:toast_notification('scp', '服务器格式不正确：' .. MANUAL_SERVER_HINT, nil, 4000)
+				return
+			end
+			fn(host, port)
+		end),
+	}, pane)
+end
+
+-- 远程当前目录：靠远程 shell 的 OSC 7（tmux 里可能收不到）；拿不到统一回退家目录 ~
+local function remote_dir(pane)
+	local cwd = pane:get_current_working_dir()
+	if cwd and type(cwd) == 'userdata' and cwd.host and cwd.host ~= ''
+		and cwd.host ~= wezterm.hostname()
+		and cwd.file_path and cwd.file_path:match('^/')
+		and not cwd.file_path:match('^/[A-Za-z]:/') then
+		return cwd.file_path
+	end
+	return '~'
+end
+
+local function with_slash(p)
+	if p:sub(-1) ~= '/' then p = p .. '/' end
+	return p
+end
+
+-- 先取资源管理器里 Ctrl+C 复制的文件/文件夹；剪贴板没有就弹文件选择框
+-- 注意必须用 powershell.exe(5.1)，pwsh 7 的 Get-Clipboard 没有 -Format
+local PICK_PS = [[
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$files = @(Get-Clipboard -Format FileDropList -ErrorAction SilentlyContinue)
+if ($files.Count -gt 0) { $files | ForEach-Object { $_.FullName }; exit 0 }
+Add-Type -AssemblyName System.Windows.Forms
+$owner = New-Object System.Windows.Forms.Form
+$owner.TopMost = $true; $owner.ShowInTaskbar = $false
+$d = New-Object System.Windows.Forms.OpenFileDialog
+$d.Multiselect = $true; $d.Title = 'Select files to upload'
+if ($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { $d.FileNames }
+$owner.Dispose()
+]]
+
+local function pick_files()
+	local ok, stdout = wezterm.run_child_process {
+		'powershell.exe', '-NoProfile', '-STA', '-Command', PICK_PS,
+	}
+	local files = {}
+	if ok and stdout then
+		for line in stdout:gmatch('[^\r\n]+') do
+			if line ~= '' then table.insert(files, line) end
+		end
+	end
+	return files
+end
+
+local function ps_quote(s)
+	return "'" .. s:gsub("'", "''") .. "'"
+end
+
+-- 在本地新标签页用 SCP_SHELL(pwsh 优先) 跑 scp（密码/指纹确认/2FA 在该标签页里交互输入）；成功自动关标签页，失败停留看报错
+local function spawn_scp(window, pane, scp_args)
+	local quoted = {}
+	for _, a in ipairs(scp_args) do table.insert(quoted, ps_quote(a)) end
+	local cmd = '& ' .. table.concat(quoted, ' ')
+		.. '; $code = $LASTEXITCODE; Write-Host "[scp exit code: $code]"'
+		.. '; if ($code -eq 0) { exit } else { Read-Host "传输失败，按回车关闭此标签页" }'
+	window:perform_action(scp_act.SpawnCommandInNewTab {
+		args = { SCP_SHELL, '-NoProfile', '-Command', cmd },
+		domain = 'DefaultDomain', -- 必须在本地跑，不能进 SSH pane 的 domain
+	}, pane)
+end
+
+local function scp_port_args(port)
+	local args = { 'scp' }
+	if port then
+		table.insert(args, '-P')
+		table.insert(args, port)
+	end
+	return args
+end
+
+local function do_upload(window, pane, force_manual)
+	with_host(window, pane, force_manual, function(host, port)
+		local files = pick_files()
+		if #files == 0 then
+			window:toast_notification('scp 上传', '未选择文件', nil, 3000)
+			return
+		end
+		window:perform_action(scp_act.PromptInputLine {
+			description = '上传以下文件到 ' .. server_display(host, port) .. '（回车确认，Esc 取消，可改目标目录）：\n'
+				.. table.concat(files, '\n'),
+			initial_value = with_slash(remote_dir(pane)),
+			action = wezterm.action_callback(function(win, p, line)
+				if not line or line == '' then return end
+				local args = scp_port_args(port)
+				table.insert(args, '-r')
+				for _, f in ipairs(files) do table.insert(args, f) end
+				table.insert(args, host .. ':' .. with_slash(line))
+				spawn_scp(win, p, args)
+			end),
+		}, pane)
+	end)
+end
+
+local function do_download(window, pane, force_manual)
+	with_host(window, pane, force_manual, function(host, port)
+		window:perform_action(scp_act.PromptInputLine {
+			description = '从 ' .. server_display(host, port) .. ' 下载到 ' .. DOWNLOAD_DIR .. '，输入远程路径（例：~/file.txt）：',
+			initial_value = with_slash(remote_dir(pane)),
+			action = wezterm.action_callback(function(win, p, line)
+				local path = line and line:match('^%s*(.-)%s*$')
+				if not path or path == '' then return end
+				if path == '~' or path == '~/' then
+					win:toast_notification('scp 下载', '远程目录未检测到、已回退家目录，请补上文件名/相对路径', nil, 4000)
+					return
+				end
+				local args = scp_port_args(port)
+				table.insert(args, '-r')
+				table.insert(args, host .. ':' .. path)
+				table.insert(args, DOWNLOAD_DIR .. '\\')
+				spawn_scp(win, p, args)
+			end),
+		}, pane)
+	end)
+end
+
+config.keys = config.keys or {}
+-- 普通上传/下载走 LEADER（Alt+Space 后按键）：小写 u 上传；下载用大写 D（小写 d 已绑 DetachDomain）
+-- Ctrl+Alt+U/D 已绑 ScrollByLine，Ctrl+Alt+Shift+U/D 改作强制手输服务器
+table.insert(config.keys, {
+	key = 'u', mods = 'LEADER',
+	action = wezterm.action_callback(function(w, p) do_upload(w, p, false) end),
+})
+table.insert(config.keys, {
+	key = 'U', mods = 'CTRL|ALT|SHIFT',
+	action = wezterm.action_callback(function(w, p) do_upload(w, p, true) end),
+})
+table.insert(config.keys, {
+	key = 'D', mods = 'LEADER',
+	action = wezterm.action_callback(function(w, p) do_download(w, p, false) end),
+})
+table.insert(config.keys, {
+	key = 'D', mods = 'CTRL|ALT|SHIFT',
+	action = wezterm.action_callback(function(w, p) do_download(w, p, true) end),
+})
+
+-- 诊断（可选）：Ctrl+Alt+I 弹 toast 看当前 pane 能拿到什么，确认后可删
+table.insert(config.keys, {
+	key = 'i', mods = 'CTRL|ALT',
+	action = wezterm.action_callback(function(window, pane)
+		local info = pane:get_foreground_process_info()
+		window:toast_notification('pane 信息',
+			'解析结果=' .. (ssh_destination(pane) or '-')
+			.. ' argv=' .. (info and table.concat(info.argv or {}, ' ') or '-'),
+			nil, 8000)
+	end),
+})
+-- ===== scp 上传/下载结束 =====
+
 return config
