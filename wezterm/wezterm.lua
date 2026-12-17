@@ -915,6 +915,21 @@ local function with_slash(p)
 	return p
 end
 
+-- 本地目录输入规范化：去首尾空白与成对双引号，~ 展开为当前用户家目录，/ 统一为 \
+local function expand_local_dir(s)
+	if not s then return nil end
+	s = s:match('^%s*(.-)%s*$')
+	if #s >= 2 and s:sub(1, 1) == '"' and s:sub(-1) == '"' then s = s:sub(2, -2) end
+	if s == '' then return nil end
+	if s == '~' then return wezterm.home_dir end
+	if s:sub(1, 2) == '~/' or s:sub(1, 2) == '~\\' then
+		s = wezterm.home_dir .. '\\' .. s:sub(3)
+	elseif s:sub(1, 1) == '~' then
+		return nil -- 只支持 ~（当前用户家目录），不支持 ~用户名
+	end
+	return (s:gsub('/', '\\'))
+end
+
 -- 先取资源管理器里 Ctrl+C 复制的文件/文件夹；剪贴板没有就弹文件选择框
 -- 注意必须用 powershell.exe(5.1)，pwsh 7 的 Get-Clipboard 没有 -Format
 local PICK_PS = [[
@@ -947,13 +962,21 @@ local function ps_quote(s)
 	return "'" .. s:gsub("'", "''") .. "'"
 end
 
+local function ensure_local_dir(dir)
+	local q = ps_quote(dir)
+	local cmd = "New-Item -ItemType Directory -Force -Path " .. q .. " | Out-Null; if (-not (Test-Path -LiteralPath " .. q .. " -PathType Container)) { exit 1 }"
+	local ok = wezterm.run_child_process { SCP_SHELL, '-NoProfile', '-Command', cmd }
+	return ok == true
+end
+
 local function base_name(p)
 	p = p:gsub('[/\\]+$', '')
 	return (p:gsub('.*[/\\]', ''))
 end
 
 -- 在本地新标签页用 SCP_SHELL(pwsh 优先) 跑 scp（密码/指纹确认/2FA 在该标签页里交互输入）；成功自动关标签页（并把目的地路径写进剪贴板），失败停留看报错
-local function spawn_scp(window, pane, scp_args, dests)
+-- pre_args 非空时先在同一标签页执行前置命令（如 ssh mkdir -p 建远程目录），失败停留看报错、不跑 scp
+local function spawn_scp(window, pane, scp_args, dests, pre_args)
 	local quoted = {}
 	for _, a in ipairs(scp_args) do table.insert(quoted, ps_quote(a)) end
 	local on_success = 'exit'
@@ -962,7 +985,13 @@ local function spawn_scp(window, pane, scp_args, dests)
 		for _, d in ipairs(dests) do table.insert(q, ps_quote(d)) end
 		on_success = 'try { Set-Clipboard -Value (@(' .. table.concat(q, ',') .. ') -join "`n") } catch {}; exit'
 	end
-	local cmd = '& ' .. table.concat(quoted, ' ')
+	local cmd = ''
+	if pre_args and #pre_args > 0 then
+		local pq = {}
+		for _, a in ipairs(pre_args) do table.insert(pq, ps_quote(a)) end
+		cmd = '& ' .. table.concat(pq, ' ') .. '; $mcode = $LASTEXITCODE; if ($mcode -ne 0) { Write-Host "[mkdir exit code: $mcode]"; Read-Host "远程建目录失败，按回车关闭此标签页"; exit }; '
+	end
+	cmd = cmd .. '& ' .. table.concat(quoted, ' ')
 		.. '; $code = $LASTEXITCODE; Write-Host "[scp exit code: $code]"'
 		.. '; if ($code -eq 0) { ' .. on_success .. ' } else { Read-Host "传输失败，按回车关闭此标签页" }'
 	window:perform_action(scp_act.SpawnCommandInNewTab {
@@ -977,6 +1006,17 @@ local function scp_port_args(port)
 		table.insert(args, '-P')
 		table.insert(args, port)
 	end
+	return args
+end
+
+local function remote_mkdir_args(host, port, remote_dir)
+	local args = { 'ssh' }
+	if port then
+		table.insert(args, '-p')
+		table.insert(args, port)
+	end
+	table.insert(args, host)
+	table.insert(args, "mkdir -p '" .. remote_dir:gsub("'", "'\\''") .. "'")
 	return args
 end
 
@@ -1002,7 +1042,7 @@ local function do_upload(window, pane, force_manual)
 				for _, f in ipairs(files) do
 					table.insert(dests, dest_dir .. base_name(f))
 				end
-				spawn_scp(win, p, args, dests)
+				spawn_scp(win, p, args, dests, remote_mkdir_args(host, port, dest_dir))
 			end),
 		}, pane)
 	end)
@@ -1011,7 +1051,7 @@ end
 local function do_download(window, pane, force_manual)
 	with_host(window, pane, force_manual, function(host, port)
 		window:perform_action(scp_act.PromptInputLine {
-			description = '从 ' .. server_display(host, port) .. ' 下载到 ' .. DOWNLOAD_DIR .. '，输入远程路径（例：~/file.txt）：',
+			description = '从 ' .. server_display(host, port) .. ' 下载，输入远程路径（例：~/file.txt）：',
 			initial_value = with_slash(remote_dir(pane)),
 			action = wezterm.action_callback(function(win, p, line)
 				local path = line and line:match('^%s*(.-)%s*$')
@@ -1020,23 +1060,40 @@ local function do_download(window, pane, force_manual)
 					win:toast_notification('scp 下载', '远程目录未检测到、已回退家目录，请补上文件名/相对路径', nil, 4000)
 					return
 				end
-				local args = scp_port_args(port)
-				table.insert(args, '-r')
-				table.insert(args, host .. ':' .. path)
-				table.insert(args, DOWNLOAD_DIR .. '\\')
-				local dests = {}
-				local b = base_name(path)
-				if b ~= '' and b ~= '.' and b ~= '..' then
-					table.insert(dests, DOWNLOAD_DIR .. '\\' .. b)
-				end
-				spawn_scp(win, p, args, dests)
+				win:perform_action(scp_act.PromptInputLine {
+					description = '下载到本地目录（支持 ~，不存在将自动创建；回车确认，Esc 取消）：',
+					initial_value = DOWNLOAD_DIR,
+					action = wezterm.action_callback(function(win2, p2, local_line)
+						if not local_line or local_line:match('^%s*$') then return end
+						local local_dir = expand_local_dir(local_line)
+						if not local_dir then
+							win2:toast_notification('scp 下载', '本地目录格式不正确（~用户名 不支持）', nil, 4000)
+							return
+						end
+						if not ensure_local_dir(local_dir) then
+							win2:toast_notification('scp 下载', '无法创建本地目录：' .. local_dir, nil, 4000)
+							return
+						end
+						local args = scp_port_args(port)
+						table.insert(args, '-r')
+						table.insert(args, host .. ':' .. path)
+						table.insert(args, local_dir .. '\\')
+						local dests = {}
+						local b = base_name(path)
+						if b ~= '' and b ~= '.' and b ~= '..' then
+							local clean_dir = local_dir:gsub('\\+$', '')
+							table.insert(dests, clean_dir .. '\\' .. b)
+						end
+						spawn_scp(win2, p2, args, dests)
+					end),
+				}, p)
 			end),
 		}, pane)
 	end)
 end
 
 config.keys = config.keys or {}
--- 普通上传/下载走 LEADER（Alt+Space 后按键）：小写 u 上传；下载用大写 D（小写 d 已绑 DetachDomain）
+-- 普通上传/下载走 LEADER（Alt+Space 后按键）：小写 u 上传、小写 e 下载(extract)；大写 D 亦可（小写 d 已绑 DetachDomain）
 -- Ctrl+Alt+U/D 已绑 ScrollByLine，Ctrl+Alt+Shift+U/D 改作强制手输服务器
 table.insert(config.keys, {
 	key = 'u', mods = 'LEADER',
@@ -1047,7 +1104,11 @@ table.insert(config.keys, {
 	action = wezterm.action_callback(function(w, p) do_upload(w, p, true) end),
 })
 table.insert(config.keys, {
-	key = 'D', mods = 'LEADER',
+	key = 'D', mods = 'LEADER|SHIFT',
+	action = wezterm.action_callback(function(w, p) do_download(w, p, false) end),
+})
+table.insert(config.keys, {
+	key = 'e', mods = 'LEADER',
 	action = wezterm.action_callback(function(w, p) do_download(w, p, false) end),
 })
 table.insert(config.keys, {
