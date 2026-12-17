@@ -947,13 +947,24 @@ local function ps_quote(s)
 	return "'" .. s:gsub("'", "''") .. "'"
 end
 
--- 在本地新标签页用 SCP_SHELL(pwsh 优先) 跑 scp（密码/指纹确认/2FA 在该标签页里交互输入）；成功自动关标签页，失败停留看报错
-local function spawn_scp(window, pane, scp_args)
+local function base_name(p)
+	p = p:gsub('[/\\]+$', '')
+	return (p:gsub('.*[/\\]', ''))
+end
+
+-- 在本地新标签页用 SCP_SHELL(pwsh 优先) 跑 scp（密码/指纹确认/2FA 在该标签页里交互输入）；成功自动关标签页（并把目的地路径写进剪贴板），失败停留看报错
+local function spawn_scp(window, pane, scp_args, dests)
 	local quoted = {}
 	for _, a in ipairs(scp_args) do table.insert(quoted, ps_quote(a)) end
+	local on_success = 'exit'
+	if dests and #dests > 0 then
+		local q = {}
+		for _, d in ipairs(dests) do table.insert(q, ps_quote(d)) end
+		on_success = 'try { Set-Clipboard -Value (@(' .. table.concat(q, ',') .. ') -join "`n") } catch {}; exit'
+	end
 	local cmd = '& ' .. table.concat(quoted, ' ')
 		.. '; $code = $LASTEXITCODE; Write-Host "[scp exit code: $code]"'
-		.. '; if ($code -eq 0) { exit } else { Read-Host "传输失败，按回车关闭此标签页" }'
+		.. '; if ($code -eq 0) { ' .. on_success .. ' } else { Read-Host "传输失败，按回车关闭此标签页" }'
 	window:perform_action(scp_act.SpawnCommandInNewTab {
 		args = { SCP_SHELL, '-NoProfile', '-Command', cmd },
 		domain = 'DefaultDomain', -- 必须在本地跑，不能进 SSH pane 的 domain
@@ -985,8 +996,13 @@ local function do_upload(window, pane, force_manual)
 				local args = scp_port_args(port)
 				table.insert(args, '-r')
 				for _, f in ipairs(files) do table.insert(args, f) end
-				table.insert(args, host .. ':' .. with_slash(line))
-				spawn_scp(win, p, args)
+				local dest_dir = with_slash(line)
+				table.insert(args, host .. ':' .. dest_dir)
+				local dests = {}
+				for _, f in ipairs(files) do
+					table.insert(dests, dest_dir .. base_name(f))
+				end
+				spawn_scp(win, p, args, dests)
 			end),
 		}, pane)
 	end)
@@ -1008,7 +1024,12 @@ local function do_download(window, pane, force_manual)
 				table.insert(args, '-r')
 				table.insert(args, host .. ':' .. path)
 				table.insert(args, DOWNLOAD_DIR .. '\\')
-				spawn_scp(win, p, args)
+				local dests = {}
+				local b = base_name(path)
+				if b ~= '' and b ~= '.' and b ~= '..' then
+					table.insert(dests, DOWNLOAD_DIR .. '\\' .. b)
+				end
+				spawn_scp(win, p, args, dests)
 			end),
 		}, pane)
 	end)
