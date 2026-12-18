@@ -1016,7 +1016,17 @@ local function remote_mkdir_args(host, port, remote_dir)
 		table.insert(args, port)
 	end
 	table.insert(args, host)
-	table.insert(args, "mkdir -p '" .. remote_dir:gsub("'", "'\\''") .. "'")
+	-- ~ 开头时不能整体加引号（会挡住远端 shell 的 ~ 展开），只引 ~ 后面的部分
+	local tilde, rest = remote_dir:match('^(~[^/]*)(.*)$')
+	local quoted_dir
+	if tilde and rest ~= '' then
+		quoted_dir = tilde .. '/' .. "'" .. rest:sub(2):gsub("'", "'\\''") .. "'"
+	elseif tilde then
+		quoted_dir = tilde
+	else
+		quoted_dir = "'" .. remote_dir:gsub("'", "'\\''") .. "'"
+	end
+	table.insert(args, 'mkdir -p ' .. quoted_dir)
 	return args
 end
 
