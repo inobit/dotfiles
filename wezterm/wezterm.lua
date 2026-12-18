@@ -84,6 +84,9 @@ config.colors = {
 config.mux_enable_ssh_agent = false
 config.ssh_backend = "LibSsh"
 
+-- 关活动标签页时回到上一个访问过的标签页（scp 临时标签页关闭后落回发起页）
+config.switch_to_last_active_tab_when_closing_tab = true
+
 -- keybindings
 config.leader = { key = "Space", mods = mod.SUPER, timeout_milliseconds = 1000 }
 config.keys = {
@@ -767,6 +770,9 @@ local function scp_find_on_path(name)
 end
 local SCP_SHELL = scp_find_on_path('pwsh.exe') and 'pwsh.exe' or 'powershell.exe'
 
+-- 提示框取消用法：Esc 在输入非空时只清空当前行、再按一次才取消；Ctrl+C 直接取消
+local CANCEL_HINT = 'Ctrl+C 取消（Esc 需在输入为空时再按一次）'
+
 -- 从本地 ssh 前台进程的命令行里挑出目标，如 ssh -p 2222 myserver -> myserver
 local function ssh_destination(pane)
 	local info = pane:get_foreground_process_info()
@@ -882,7 +888,7 @@ local function with_host(window, pane, force_manual, fn)
 		return
 	end
 	window:perform_action(scp_act.PromptInputLine {
-		description = '输入服务器：' .. MANUAL_SERVER_HINT .. '\n回车确认，Esc 取消：',
+		description = '输入服务器：' .. MANUAL_SERVER_HINT .. '\n回车确认，' .. CANCEL_HINT .. '：',
 		initial_value = '',
 		action = wezterm.action_callback(function(_, _, line)
 			if not line or line:match('^%s*$') then
@@ -930,12 +936,21 @@ local function expand_local_dir(s)
 	return (s:gsub('/', '\\'))
 end
 
--- 先取资源管理器里 Ctrl+C 复制的文件/文件夹；剪贴板没有就弹文件选择框
+-- 先取资源管理器里 Ctrl+C 复制的文件/文件夹；没有则看剪贴板里是否有图片（如 Snipaste 截图），有就存临时 PNG 当文件上传；都没有再弹文件选择框
 -- 注意必须用 powershell.exe(5.1)，pwsh 7 的 Get-Clipboard 没有 -Format
 local PICK_PS = [[
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-$files = @(Get-Clipboard -Format FileDropList -ErrorAction SilentlyContinue)
+$files = @(Get-Clipboard -Format FileDropList -ErrorAction SilentlyContinue | Where-Object { $_ -and $_.FullName })
 if ($files.Count -gt 0) { $files | ForEach-Object { $_.FullName }; exit 0 }
+try {
+  $img = Get-Clipboard -Format Image -ErrorAction Stop
+  if ($img) {
+    $p = Join-Path $env:TEMP ('clip-{0}.png' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    $img.Save($p, [System.Drawing.Imaging.ImageFormat]::Png)
+    Write-Output $p
+    exit 0
+  }
+} catch { }
 Add-Type -AssemblyName System.Windows.Forms
 $owner = New-Object System.Windows.Forms.Form
 $owner.TopMost = $true; $owner.ShowInTaskbar = $false
@@ -974,22 +989,41 @@ local function base_name(p)
 	return (p:gsub('.*[/\\]', ''))
 end
 
+local function is_clip_temp(p)
+	if not p then return false end
+	local b = base_name(p)
+	return b:match('^clip%-') ~= nil or b:match('^wezterm%-clipboard%-') ~= nil
+end
+
+-- 只删本次取文件生成的那一份临时图，不扫描目录、不动其它文件
+local function remove_this_clip_temp(p)
+	if is_clip_temp(p) then
+		local ok = wezterm.run_child_process { SCP_SHELL, '-NoProfile', '-Command', 'Remove-Item -LiteralPath ' .. ps_quote(p) .. ' -Force -ErrorAction SilentlyContinue' }
+		return ok == true
+	end
+	return false
+end
+
 -- 在本地新标签页用 SCP_SHELL(pwsh 优先) 跑 scp（密码/指纹确认/2FA 在该标签页里交互输入）；成功自动关标签页（并把目的地路径写进剪贴板），失败停留看报错
 -- pre_args 非空时先在同一标签页执行前置命令（如 ssh mkdir -p 建远程目录），失败停留看报错、不跑 scp
-local function spawn_scp(window, pane, scp_args, dests, pre_args)
+local function spawn_scp(window, pane, scp_args, dests, pre_args, clip_temp_path)
 	local quoted = {}
 	for _, a in ipairs(scp_args) do table.insert(quoted, ps_quote(a)) end
-	local on_success = 'exit'
+	local cleanup_cmd = ''
+	if clip_temp_path and is_clip_temp(clip_temp_path) then
+		cleanup_cmd = '; Remove-Item -LiteralPath ' .. ps_quote(clip_temp_path) .. ' -Force -ErrorAction SilentlyContinue'
+	end
+	local on_success = 'exit' .. cleanup_cmd
 	if dests and #dests > 0 then
 		local q = {}
 		for _, d in ipairs(dests) do table.insert(q, ps_quote(d)) end
-		on_success = 'try { Set-Clipboard -Value (@(' .. table.concat(q, ',') .. ') -join "`n") } catch {}; exit'
+		on_success = 'try { Set-Clipboard -Value (@(' .. table.concat(q, ',') .. ') -join "`n") } catch {}' .. cleanup_cmd .. '; exit'
 	end
 	local cmd = ''
 	if pre_args and #pre_args > 0 then
 		local pq = {}
 		for _, a in ipairs(pre_args) do table.insert(pq, ps_quote(a)) end
-		cmd = '& ' .. table.concat(pq, ' ') .. '; $mcode = $LASTEXITCODE; if ($mcode -ne 0) { Write-Host "[mkdir exit code: $mcode]"; Read-Host "远程建目录失败，按回车关闭此标签页"; exit }; '
+		cmd = '& ' .. table.concat(pq, ' ') .. '; $mcode = $LASTEXITCODE; if ($mcode -ne 0) { Write-Host "[mkdir exit code: $mcode]"' .. cleanup_cmd .. '; Read-Host "远程建目录失败，按回车关闭此标签页"; exit }; '
 	end
 	cmd = cmd .. '& ' .. table.concat(quoted, ' ')
 		.. '; $code = $LASTEXITCODE; Write-Host "[scp exit code: $code]"'
@@ -1038,11 +1072,16 @@ local function do_upload(window, pane, force_manual)
 			return
 		end
 		window:perform_action(scp_act.PromptInputLine {
-			description = '上传以下文件到 ' .. server_display(host, port) .. '（回车确认，Esc 取消，可改目标目录）：\n'
+			description = '上传以下文件到 ' .. server_display(host, port) .. '（回车确认，' .. CANCEL_HINT .. '，可改目标目录）：\n'
 				.. table.concat(files, '\n'),
 			initial_value = with_slash(remote_dir(pane)),
 			action = wezterm.action_callback(function(win, p, line)
-				if not line or line == '' then return end
+				if not line or line == '' then
+					for _, one in ipairs(files) do
+						remove_this_clip_temp(one)
+					end
+					return
+				end
 				local args = scp_port_args(port)
 				table.insert(args, '-r')
 				for _, f in ipairs(files) do table.insert(args, f) end
@@ -1052,7 +1091,11 @@ local function do_upload(window, pane, force_manual)
 				for _, f in ipairs(files) do
 					table.insert(dests, dest_dir .. base_name(f))
 				end
-				spawn_scp(win, p, args, dests, remote_mkdir_args(host, port, dest_dir))
+				local clip_temp_path = nil
+				for _, one in ipairs(files) do
+					if is_clip_temp(one) then clip_temp_path = one; break end
+				end
+				spawn_scp(win, p, args, dests, remote_mkdir_args(host, port, dest_dir), clip_temp_path)
 			end),
 		}, pane)
 	end)
@@ -1071,7 +1114,7 @@ local function do_download(window, pane, force_manual)
 					return
 				end
 				win:perform_action(scp_act.PromptInputLine {
-					description = '下载到本地目录（支持 ~，不存在将自动创建；回车确认，Esc 取消）：',
+					description = '下载到本地目录（支持 ~，不存在将自动创建；回车确认，' .. CANCEL_HINT .. '）：',
 					initial_value = DOWNLOAD_DIR,
 					action = wezterm.action_callback(function(win2, p2, local_line)
 						if not local_line or local_line:match('^%s*$') then return end
