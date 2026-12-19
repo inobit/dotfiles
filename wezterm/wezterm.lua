@@ -22,7 +22,8 @@ config.window_padding = {
 }
 
 -- font（字体只在这一处定义，下方 font_rules 自动跟随，改字体无需同步修改）
-local font_list = { "JetBrainsMonoNL Nerd Font", "Maple Mono Normal CN" }
+-- 字体安装：scoop install nerd-fonts/JetBrainsMono-NF nerd-fonts/Maple-Mono-NF-CN
+local font_list = { "JetBrainsMonoNL Nerd Font", "Maple Mono NF CN" }
 config.font = wezterm.font_with_fallback(font_list)
 config.font_size = 12.5
 config.line_height = 1.1
